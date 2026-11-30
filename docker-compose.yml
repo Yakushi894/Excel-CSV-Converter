@@ -1,0 +1,11 @@
+services:
+  excel-csv-converter:
+    image: yuichi894/excel-csv-converter:latest
+    container_name: excel-csv-converter
+    restart: unless-stopped
+    ports:
+      - "18090:8080"
+    environment:
+      - TZ=Asia/Tokyo
+    volumes:
+      - /volume1/docker/excel-csv-converter/data:/data
