@@ -74,6 +74,10 @@ Excel横断検索（Excel_Multi-Sheet_Search）と同じ見た目・操作感に
 1. File Stationでフォルダを作ります：`/volume1/docker/excel-csv-converter/data`
 2. Container Manager → プロジェクト → 作成 で、このリポジトリの `docker-compose.yml` の内容を取り込みます
    - イメージは `yuichi894/excel-csv-converter:latest` です
+   - compose内の `volumes:` の行（`/volume1/docker/excel-csv-converter/data:/data`）は**無くても動きます**が、
+     無いと「列の選択の記憶」がコンテナの作り直し（更新）のたびに消えます。付けることを推奨します
+   - 付けたかどうか・書き込めるかどうかは、画面の「1.」の上にある**保存先チェック**の表示で確認できます
+     （緑＝OK／黄＝割り当てなし／赤＝書き込み不可）
 3. プロジェクトを開始します
 4. ブラウザで `http://<NASのIPアドレス>:18090/` を開いて使います
 

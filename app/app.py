@@ -15,12 +15,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import openpyxl
 
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 PORT = int(os.environ.get("PORT", "8080"))
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+try:
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+except Exception:
+    pass  # 保存先に問題がある場合は起動はさせて、画面の権限チェックで知らせる
 
 # token -> {"path":..., "filename":...}
 FILES = {}
@@ -35,6 +38,33 @@ def col_letter(idx):
         idx, r = divmod(idx - 1, 26)
         s = chr(65 + r) + s
     return s
+
+
+def data_status():
+    """保存先 /data の権限チェック。書き込み可否（実書込みで確認）と、
+    ボリューム割り当ての有無（/proc/mounts で /data がマウント点か）を返す。"""
+    writable = False
+    probe = os.path.join(DATA_DIR, ".ecc_probe")
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        with open(probe, encoding="utf-8") as f:
+            writable = f.read() == "ok"
+        os.remove(probe)
+    except Exception:
+        writable = False
+    mounted = False
+    try:
+        with open("/proc/mounts", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == DATA_DIR:
+                    mounted = True
+                    break
+    except Exception:
+        pass
+    return {"data_dir": DATA_DIR, "writable": writable, "mounted": mounted}
 
 
 def load_settings():
@@ -207,6 +237,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
   <div class="card">
     <h2>1. Excelファイル</h2>
+    <div id="dataStatus" style="font-size:13px;padding:9px 12px;border-radius:6px;margin-bottom:10px;background:#eef3f0">保存先を確認中…</div>
     <div id="dropzone" style="border:2px dashed #1f6f43;border-radius:8px;padding:22px;text-align:center;background:#f2f8f4;cursor:pointer;margin-bottom:10px">
       <div style="font-size:15px">ここにExcelファイルをドラッグ＆ドロップ</div>
       <div class="hint">またはクリックしてファイルを選ぶ（.xlsx / .xlsm）</div>
@@ -245,6 +276,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <script>
 let token = null, columns = [];
 const $ = id => document.getElementById(id);
+
+fetch("/api/health").then(r => r.json()).then(h => {
+  const el = $("dataStatus"), d = h.data || {};
+  if (d.writable && d.mounted) {
+    el.style.background = "#e3f2e7"; el.style.color = "#1f6f43";
+    el.textContent = "保存先チェック: OK（書き込み可・フォルダ割り当てあり）。列の選択は記憶され、更新しても消えません。";
+  } else if (d.writable && !d.mounted) {
+    el.style.background = "#fff3cd"; el.style.color = "#7a5b00";
+    el.innerHTML = "保存先チェック: 書き込みはできますが、<b>フォルダ割り当てがありません</b>。このままでも使えますが、コンテナを作り直す（更新する）と<b>列の選択の記憶が消えます</b>。残したい場合は docker-compose に <code>/volume1/docker/excel-csv-converter/data:/data</code> を追加してください。";
+  } else {
+    el.style.background = "#fde2e2"; el.style.color = "#8a1f1f";
+    el.innerHTML = "保存先チェック: <b>" + escapeHtml(d.data_dir || "/data") + " に書き込めません</b>。列の選択が記憶されません。フォルダの権限、または docker-compose の <code>/volume1/docker/excel-csv-converter/data:/data</code> の割り当てを確認してください。";
+  }
+}).catch(() => { $("dataStatus").textContent = "保存先チェック: 取得できませんでした"; });
 
 async function loadFile(sheet) {
   const f = $("file").files[0];
@@ -370,7 +415,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif self.path == "/api/health":
-            self.send_json(200, {"ok": True, "version": APP_VERSION})
+            self.send_json(200, {"ok": True, "version": APP_VERSION, "data": data_status()})
         else:
             self.send_json(404, {"error": "not found"})
 
