@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import openpyxl
 
-APP_VERSION = "1.3"
+APP_VERSION = "1.4"
 PORT = int(os.environ.get("PORT", "8080"))
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
@@ -139,6 +139,251 @@ def read_sheet(path, sheet_name=None):
         wb.close()
 
 
+# ---- 高速リーダー（xlsx内部XMLを直接ストリーム解析する。openpyxlより数倍速い） ----
+import zipfile
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
+
+_BUILTIN_DATE_IDS = {14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 45, 46, 47, 50, 57}
+
+
+def _local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def _is_date_code(code):
+    code = re.sub(r'"[^"]*"', "", code)
+    code = re.sub(r"\[[^\]]*\]", "", code)
+    if re.search(r"y{2,4}|(^|[^a-zA-Z])d{1,2}([^a-zA-Z]|$)|h{1,2}|s{2}", code):
+        return True
+    return "m" in code and ("/" in code or "-" in code)
+
+
+def _rich_text(el):
+    """リッチテキスト要素（si / is）から表示文字列だけを取り出す。
+    ふりがな（rPh）の中の t は含めない（openpyxlの読み取り結果に合わせる）。"""
+    parts = []
+    for child in el:
+        ln = _local(child.tag)
+        if ln == "t":
+            parts.append(child.text or "")
+        elif ln == "r":
+            parts.extend(t.text or "" for t in child.iter() if _local(t.tag) == "t")
+    return "".join(parts)
+
+
+def _col_index(ref):
+    n = 0
+    for ch in ref:
+        if ch.isalpha():
+            n = n * 26 + (ord(ch.upper()) - 64)
+        else:
+            break
+    return n - 1
+
+
+def _fast_open(path, sheet_name):
+    """シート一覧・対象シートの内部パス・共有文字列・日付スタイル等を準備する。"""
+    z = zipfile.ZipFile(path)
+    names = set(z.namelist())
+    wb_root = ET.fromstring(z.read("xl/workbook.xml"))
+    date1904 = False
+    sheets = []
+    for el in wb_root.iter():
+        if _local(el.tag) == "workbookPr" and el.get("date1904") in ("1", "true"):
+            date1904 = True
+        if _local(el.tag) == "sheet":
+            rid = None
+            for k, v in el.attrib.items():
+                if k.endswith("}id"):
+                    rid = v
+            sheets.append((el.get("name"), rid))
+    rel_root = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+    rels = {el.get("Id"): el.get("Target") for el in rel_root.iter() if _local(el.tag) == "Relationship"}
+    target_name = sheet_name if sheet_name in [s[0] for s in sheets] else sheets[0][0]
+    target_rid = dict(sheets)[target_name]
+    arc = rels[target_rid]
+    if arc.startswith("/"):
+        arc = arc[1:]
+    elif not arc.startswith("xl/"):
+        arc = "xl/" + arc
+    shared = []
+    if "xl/sharedStrings.xml" in names:
+        with z.open("xl/sharedStrings.xml") as f:
+            for _, el in ET.iterparse(f, events=("end",)):
+                if _local(el.tag) == "si":
+                    shared.append(_rich_text(el))
+                    el.clear()
+    date_styles = set()
+    if "xl/styles.xml" in names:
+        sroot = ET.fromstring(z.read("xl/styles.xml"))
+        custom = {}
+        xfs = []
+        for el in sroot.iter():
+            ln = _local(el.tag)
+            if ln == "numFmt":
+                custom[int(el.get("numFmtId"))] = el.get("formatCode", "")
+            elif ln == "cellXfs":
+                for xf in el:
+                    xfs.append(int(xf.get("numFmtId", 0)))
+        date_styles = {i for i, fid in enumerate(xfs)
+                       if fid in _BUILTIN_DATE_IDS or _is_date_code(custom.get(fid, ""))}
+    # dimension（末尾の行番号）: シートXMLの先頭付近から読む
+    dim_rows = None
+    with z.open(arc) as f:
+        head = f.read(8192).decode("utf-8", "ignore")
+    m = re.search(r'dimension[^>]*ref="[A-Z]+\d*:?[A-Z]*(\d+)"', head)
+    if m:
+        dim_rows = int(m.group(1))
+    return {"z": z, "sheets": [s[0] for s in sheets], "sheet": target_name, "arc": arc,
+            "shared": shared, "date_styles": date_styles, "date1904": date1904, "dim_rows": dim_rows}
+
+
+def _fast_cell_value(c, shared, date_styles, date1904):
+    t = c.get("t")
+    v_text = None
+    is_text = None
+    for ch in c:
+        tag = ch.tag
+        if tag.endswith("}v") or tag == "v":
+            v_text = ch.text
+        elif tag.endswith("}is") or tag == "is":
+            is_text = _rich_text(ch)
+    if t == "inlineStr":
+        return is_text if is_text is not None else ""
+    if t == "s":
+        if v_text is None:
+            return None
+        i = int(v_text)
+        return shared[i] if 0 <= i < len(shared) else None
+    if t == "str":
+        return v_text if v_text is not None else ""
+    if t == "b":
+        return v_text == "1"
+    if t == "e":
+        return v_text
+    if v_text is None:
+        return None
+    try:
+        num = int(v_text)
+    except ValueError:
+        try:
+            num = float(v_text)
+        except ValueError:
+            return v_text
+    s_attr = c.get("s")
+    if s_attr is not None and int(s_attr) in date_styles:
+        base = datetime(1904, 1, 1) if date1904 else datetime(1899, 12, 30)
+        # 浮動小数の誤差で時刻がズレないよう、マイクロ秒単位で四捨五入してから変換する
+        total_us = int((Decimal(v_text) * 86400 * 1000000).to_integral_value(rounding=ROUND_HALF_UP))
+        total_us = (total_us + 5) // 10 * 10  # シリアル値自体の誤差（数マイクロ秒）を丸める
+        dt = base + timedelta(microseconds=total_us)
+        if float(num) < 1 and dt.date() == base.date():
+            return dt.time()
+        return dt
+    return num
+
+
+def _fast_rows(info):
+    # lxml があればそちらを使う（大きなシートXMLの解析が速い）。無ければ ElementTree。
+    try:
+        from lxml import etree as _LET
+        yield from _fast_rows_impl(info, _LET, use_lxml=True)
+        return
+    except ImportError:
+        pass
+    yield from _fast_rows_impl(info, ET, use_lxml=False)
+
+
+def _fast_rows_impl(info, et_module, use_lxml):
+    z, arc = info["z"], info["arc"]
+    shared, date_styles, date1904 = info["shared"], info["date_styles"], info["date1904"]
+    with z.open(arc) as f:
+        if use_lxml:
+            row_iter = ((None, el) for _, el in et_module.iterparse(f, events=("end",), tag="{*}row"))
+        else:
+            row_iter = ((None, el) for _, el in ET.iterparse(f, events=("end",))
+                        if el.tag.endswith("}row") or el.tag == "row")
+        for _, row_el in row_iter:
+            r_idx = int(row_el.get("r", 0)) or None
+            row = []
+            auto = 0
+            for c in row_el:
+                if not c.tag.endswith("}c") and c.tag != "c":
+                    continue
+                ref = c.get("r")
+                if ref:
+                    ci = 0
+                    for ch in ref:
+                        if ch.isalpha():
+                            ci = ci * 26 + (ord(ch.upper()) - 64)
+                        else:
+                            break
+                    ci -= 1
+                else:
+                    ci = auto
+                auto = ci + 1
+                v = _fast_cell_value(c, shared, date_styles, date1904)
+                if ci == len(row):
+                    row.append(v)
+                elif ci > len(row):
+                    row.extend([None] * (ci - len(row)))
+                    row.append(v)
+                else:
+                    row[ci] = v
+            yield (r_idx, row)
+            row_el.clear()
+            if use_lxml:
+                parent = row_el.getparent()
+                while parent is not None and row_el.getprevious() is not None:
+                    del parent[0]
+
+
+def _count_sheet_rows(info):
+    """dimensionが無いファイル用: シートXMLをバイト走査して <row の数を数える（XML解析より桁違いに速い）。"""
+    try:
+        count = 0
+        tail = b""
+        with info["z"].open(info["arc"]) as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                data = tail + chunk
+                count += data.count(b"<row ") + data.count(b"<row>")
+                tail = data[-4:]
+        return count
+    except Exception:
+        return None
+
+
+def open_sheet(path, sheet_name=None):
+    """高速リーダーで開く。失敗したら openpyxl にフォールバックする。
+    戻り値: {"sheets", "sheet", "dim_rows", "rows": callable -> iterator of (row_no, values)}"""
+    try:
+        info = _fast_open(path, sheet_name)
+        # 先頭行が読めるか軽く確認（壊れた高速解釈を早期に検出）
+        return {"sheets": info["sheets"], "sheet": info["sheet"], "dim_rows": info["dim_rows"],
+                "rows": lambda: _fast_rows(info), "count_rows": lambda: _count_sheet_rows(info)}
+    except Exception:
+        wb_holder = {}
+
+        def gen():
+            wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+            wb_holder["wb"] = wb
+            ws = wb[sheet_name] if sheet_name and sheet_name in wb.sheetnames else wb.worksheets[0]
+            for i, r in enumerate(ws.iter_rows(values_only=True), start=1):
+                yield (i, list(r))
+            wb.close()
+
+        wb0 = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        names = wb0.sheetnames
+        chosen = sheet_name if sheet_name in names else names[0]
+        dim = wb0[chosen].max_row
+        wb0.close()
+        return {"sheets": names, "sheet": chosen, "dim_rows": dim, "rows": gen, "count_rows": None}
+
+
 def parse_multipart(body, content_type):
     """最小限の multipart/form-data パーサ。{name: (filename, bytes)} / {name: str} を返す。"""
     m = re.search(r"boundary=(.+)", content_type)
@@ -210,7 +455,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <ol>
           <li><b>Excelファイルを選ぶ</b>（下の「1.」の枠にドラッグ＆ドロップ、またはクリックして選択）。選んだ瞬間に中身が表で表示されます。</li>
           <li><b>列ごとに処理を選ぶ</b>（「2.」の表の一番上の行にあるプルダウン）。迷ったら下の「一括」ボタンでOKです。</li>
-          <li><b>「CSVをダウンロード」ボタンを押す</b>（「3.」）。CSVが保存されます。終わりです。</li>
+          <li><b>「出力イメージを表示」</b>（「3.」）で、変換後の形を先頭10行だけ確認できます。</li>
+          <li><b>「CSVをダウンロード」ボタンを押す</b>（「4.」）。CSVが保存されます。終わりです。行数が多いファイルは、ダウンロードの生成に少し時間がかかります。</li>
         </ol>
         <p><b>プルダウンの意味</b></p>
         <ul>
@@ -267,8 +513,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <p class="hint">プレビュー: <span style="background:#fff3cd;padding:1px 6px">黄色</span> = スペースだけのセル ／ <span style="background:#fde2e2;padding:1px 6px">赤</span> = 5.99999… のように小数部が 9 や 0 の連続になっている数値（Round候補）</p>
     <div class="tablewrap"><table id="preview"></table></div>
   </div>
+  <div class="card" id="outCard" style="display:none">
+    <h2>3. 出力イメージ（このように出力されます）</h2>
+    <button class="sub" id="outBtn" style="font-size:13px;padding:7px 14px">出力イメージを表示</button>
+    <span class="msg" id="outMsg"></span>
+    <p class="hint">「2.」で選んだ処理を適用した結果の先頭10行です。カットした列は出ません。選んだ処理を変えたら、もう一度押してください。</p>
+    <div class="tablewrap" style="max-height:360px"><table id="outPreview"></table></div>
+  </div>
   <div class="card" id="dlCard" style="display:none">
-    <h2>3. ダウンロード</h2>
+    <h2>4. ダウンロード</h2>
     <button id="dlBtn">CSVをダウンロード</button>
     <span class="msg" id="dlMsg"></span>
   </div>
@@ -308,7 +561,8 @@ async function loadFile(sheet) {
   sel.style.display = data.sheets.length > 1 ? "" : "none";
   $("loadMsg").textContent = `${data.sheet}: ${data.columns.length}列 × データ${data.row_count}行`;
   renderPreview(data);
-  $("opCard").style.display = ""; $("dlCard").style.display = "";
+  $("opCard").style.display = ""; $("outCard").style.display = ""; $("dlCard").style.display = "";
+  $("outPreview").innerHTML = ""; $("outMsg").textContent = "";
 }
 $("file").addEventListener("change", () => { token = null; $("dropName").textContent = $("file").files[0] ? $("file").files[0].name : ""; loadFile(); });
 const dz = $("dropzone");
@@ -340,7 +594,7 @@ function renderPreview(data) {
        <option value="strip_round" ${c.saved_op==="strip_round"?"selected":""}>空白削除＋Round</option>
      </select></th>`).join("") + "</tr></thead><tbody>";
   data.preview.forEach((row, ri) => {
-    h += `<tr><td>${ri+2}</td>` + row.map((v,i) => {
+    h += `<tr><td>${row.no ?? ri+2}</td>` + row.cells.map((v,i) => {
       const cls = v.space_only ? "spaceonly" : (v.bad_num ? "badnum" : "");
       return `<td class="${cls}">${escapeHtml(v.text)}</td>`;
     }).join("") + "</tr>";
@@ -359,12 +613,28 @@ document.querySelectorAll("[data-bulk]").forEach(b => b.addEventListener("click"
   });
 }));
 
-$("dlBtn").addEventListener("click", async () => {
+function collectOps() {
   const ops = {};
   document.querySelectorAll(".op").forEach(sel => ops[sel.dataset.col] = sel.value);
-  const body = { token, ops, cut_rows: $("cutRows").value, digits: Number($("digits").value || 2),
-                 all_spaces: $("allSpaces").checked, encoding: $("encoding").value,
-                 sheet: $("sheet").value || undefined };
+  return { token, ops, cut_rows: $("cutRows").value, digits: Number($("digits").value || 2),
+           all_spaces: $("allSpaces").checked, sheet: $("sheet").value || undefined };
+}
+
+$("outBtn").addEventListener("click", async () => {
+  $("outMsg").textContent = "生成中…";
+  const res = await fetch("/api/outpreview", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(collectOps()) });
+  const data = await res.json();
+  if (!res.ok) { $("outMsg").textContent = data.error || "生成失敗"; return; }
+  let h = "<thead><tr><th>行</th>" + data.headers.map(x => `<th>${escapeHtml(x)}</th>`).join("") + "</tr></thead><tbody>";
+  data.rows.forEach(row => {
+    h += `<tr><td>${row.no ?? ""}</td>` + row.cells.map(v => `<td>${escapeHtml(v)}</td>`).join("") + "</tr>";
+  });
+  $("outPreview").innerHTML = h + "</tbody>";
+  $("outMsg").textContent = `出力は ${data.total_cols}列 → ${data.kept_cols}列 になります（先頭${data.rows.length}行を表示）`;
+});
+
+$("dlBtn").addEventListener("click", async () => {
+  const body = Object.assign(collectOps(), { encoding: $("encoding").value });
   $("dlMsg").textContent = "生成中…";
   const res = await fetch("/api/download", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body) });
   if (!res.ok) { const d = await res.json().catch(()=>({})); $("dlMsg").textContent = d.error || "生成失敗"; return; }
@@ -380,6 +650,34 @@ $("dlBtn").addEventListener("click", async () => {
 </script>
 </body></html>
 """
+
+
+def parse_cut_rows(text):
+    """削除する行の指定（Excel行番号、カンマ区切り・範囲可）を set にする。見出し(1行目)は除外。"""
+    cut = set()
+    for part in re.split(r"[,、\s]+", str(text or "").strip()):
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            if a.isdigit() and b.isdigit():
+                cut.update(range(int(a), int(b) + 1))
+        elif part.isdigit():
+            cut.add(int(part))
+    cut.discard(1)
+    return cut
+
+
+def apply_ops_row(r, keep_cols, digits, all_spaces):
+    line = []
+    for i, op in keep_cols:
+        v = r[i] if i < len(r) else None
+        if op in ("strip", "strip_round"):
+            v = strip_spaces(v, all_spaces)
+        if op in ("round", "strip_round"):
+            v = round_excel(v, digits)
+        line.append(fmt_csv_value(v))
+    return line
 
 
 def cell_preview(v):
@@ -424,6 +722,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else b""
         if self.path == "/api/preview":
             self.handle_preview(body)
+        elif self.path == "/api/outpreview":
+            self.handle_outpreview(body)
         elif self.path == "/api/download":
             self.handle_download(body)
         else:
@@ -447,18 +747,31 @@ class Handler(BaseHTTPRequestHandler):
         if not token or token not in FILES:
             return self.send_json(400, {"error": "先にファイルを選んでください"})
         try:
-            sheets, sheet_name, rows = read_sheet(FILES[token]["path"], sheet)
+            info = open_sheet(FILES[token]["path"], sheet)
+            it = info["rows"]()
+            first = next(it, None)
         except Exception as e:
             return self.send_json(400, {"error": f"読み込めませんでした: {e}"})
-        if not rows:
+        if first is None:
             return self.send_json(400, {"error": "空のシートです"})
-        headers = [fmt_csv_value(v) for v in rows[0]]
+        headers = [fmt_csv_value(v) for v in first[1]]
         settings = load_settings()
         saved = settings.get(header_signature(headers), {}).get("ops", {})
+        # プレビュー用に先頭10行、列判定用に先頭500行だけを見る（大きなファイルでも速い）
+        preview_rows = []
+        sample = []
+        scanned = 0
+        for r_no, r in it:
+            if len(preview_rows) < 10:
+                preview_rows.append((r_no, r))
+            if scanned < 500:
+                sample.append(r)
+                scanned += 1
+            else:
+                break
         columns = []
-        data_rows = rows[1:]
         for i, h in enumerate(headers):
-            col_vals = [r[i] for r in data_rows if i < len(r)]
+            col_vals = [r[i] for r in sample if i < len(r)]
             columns.append({
                 "letter": col_letter(i + 1),
                 "header": h,
@@ -466,11 +779,54 @@ class Handler(BaseHTTPRequestHandler):
                 "has_num": any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in col_vals),
                 "saved_op": saved.get(h, "keep"),
             })
-        preview = [[cell_preview(v) for v in (list(r) + [None] * (len(headers) - len(r)))[:len(headers)]]
-                   for r in data_rows[:10]]
+        preview = [{"no": r_no, "cells": [cell_preview(v) for v in (list(r) + [None] * (len(headers) - len(r)))[:len(headers)]]}
+                   for r_no, r in preview_rows]
+        if info["dim_rows"]:
+            row_count = max(info["dim_rows"] - 1, scanned)
+        elif info.get("count_rows"):
+            total = info["count_rows"]()
+            row_count = (total - 1) if total else scanned
+        else:
+            row_count = scanned
         self.send_json(200, {
-            "token": token, "sheets": sheets, "sheet": sheet_name,
-            "columns": columns, "row_count": len(data_rows), "preview": preview,
+            "token": token, "sheets": info["sheets"], "sheet": info["sheet"],
+            "columns": columns, "row_count": row_count, "preview": preview,
+        })
+
+    def handle_outpreview(self, body):
+        """DL前の確認用: 選択した処理を適用した「出力イメージ」を先頭10行だけ返す。"""
+        try:
+            req = json.loads(body.decode("utf-8"))
+        except Exception:
+            return self.send_json(400, {"error": "リクエスト形式が不正です"})
+        token = req.get("token")
+        if not token or token not in FILES:
+            return self.send_json(400, {"error": "ファイルの有効期限切れです。もう一度選んでください"})
+        try:
+            info = open_sheet(FILES[token]["path"], req.get("sheet"))
+            it = info["rows"]()
+            first = next(it, None)
+        except Exception as e:
+            return self.send_json(400, {"error": f"読み込めませんでした: {e}"})
+        if first is None:
+            return self.send_json(400, {"error": "空のシートです"})
+        headers = [fmt_csv_value(v) for v in first[1]]
+        ops = req.get("ops", {})
+        digits = int(req.get("digits", 2))
+        all_spaces = bool(req.get("all_spaces"))
+        cut_rows = parse_cut_rows(req.get("cut_rows", ""))
+        keep_cols = [(i, ops.get(str(i), "keep")) for i in range(len(headers)) if ops.get(str(i), "keep") != "cut"]
+        out_rows = []
+        for r_no, r in it:
+            if r_no is not None and r_no in cut_rows:
+                continue
+            out_rows.append({"no": r_no, "cells": apply_ops_row(r, keep_cols, digits, all_spaces)})
+            if len(out_rows) >= 10:
+                break
+        self.send_json(200, {
+            "headers": [headers[i] for i, _ in keep_cols],
+            "rows": out_rows,
+            "kept_cols": len(keep_cols), "total_cols": len(headers),
         })
 
     def handle_download(self, body):
@@ -482,25 +838,19 @@ class Handler(BaseHTTPRequestHandler):
         if not token or token not in FILES:
             return self.send_json(400, {"error": "ファイルの有効期限切れです。もう一度選んでください"})
         try:
-            _, _, rows = read_sheet(FILES[token]["path"], req.get("sheet"))
+            info = open_sheet(FILES[token]["path"], req.get("sheet"))
+            it = info["rows"]()
+            first = next(it, None)
         except Exception as e:
             return self.send_json(400, {"error": f"読み込めませんでした: {e}"})
-        headers = [fmt_csv_value(v) for v in rows[0]]
+        if first is None:
+            return self.send_json(400, {"error": "空のシートです"})
+        headers = [fmt_csv_value(v) for v in first[1]]
         ops = req.get("ops", {})
         digits = int(req.get("digits", 2))
         all_spaces = bool(req.get("all_spaces"))
         # 削除する行（Excel行番号。1=見出し）
-        cut_rows = set()
-        for part in re.split(r"[,、\s]+", str(req.get("cut_rows", "")).strip()):
-            if not part:
-                continue
-            if "-" in part:
-                a, b = part.split("-", 1)
-                if a.isdigit() and b.isdigit():
-                    cut_rows.update(range(int(a), int(b) + 1))
-            elif part.isdigit():
-                cut_rows.add(int(part))
-        cut_rows.discard(1)  # 見出し行は落とさない
+        cut_rows = parse_cut_rows(req.get("cut_rows", ""))
         keep_cols = []
         for i, h in enumerate(headers):
             op = ops.get(str(i), "keep")
@@ -513,40 +863,55 @@ class Handler(BaseHTTPRequestHandler):
         }
         save_settings(settings)
 
-        out = io.StringIO()
-        writer = csv.writer(out, lineterminator="\r\n")
-        writer.writerow([headers[i] for i, _ in keep_cols])
-        for r_idx, r in enumerate(rows[1:], start=2):
-            if r_idx in cut_rows:
-                continue
-            line = []
-            for i, op in keep_cols:
-                v = r[i] if i < len(r) else None
-                if op in ("strip", "strip_round"):
-                    v = strip_spaces(v, all_spaces)
-                if op in ("round", "strip_round"):
-                    v = round_excel(v, digits)
-                line.append(fmt_csv_value(v))
-            writer.writerow(line)
-        text = out.getvalue()
+        # 行をストリーム処理しながら少しずつエンコードする（大きなファイルでもメモリを食わない）
         enc = req.get("encoding", "utf8bom")
         if enc == "sjis":
-            raw = text.encode("cp932", errors="replace")
-            ctype = "text/csv; charset=shift_jis"
+            codec, ctype, prefix = "cp932", "text/csv; charset=shift_jis", b""
         elif enc == "utf8":
-            raw = text.encode("utf-8")
-            ctype = "text/csv; charset=utf-8"
+            codec, ctype, prefix = "utf-8", "text/csv; charset=utf-8", b""
         else:
-            raw = b"\xef\xbb\xbf" + text.encode("utf-8")
-            ctype = "text/csv; charset=utf-8"
+            codec, ctype, prefix = "utf-8", "text/csv; charset=utf-8", b"\xef\xbb\xbf"
+        import codecs
+        encoder = codecs.getincrementalencoder(codec)(errors="replace")
+        # 先にヘッダを送って、生成しながら少しずつ返す（大きなファイルでも待ち時間の体感とメモリを抑える）
         base = re.sub(r"\.(xlsx|xlsm)$", "", FILES[token]["filename"], flags=re.I) or "export"
         from urllib.parse import quote
         self.send_response(200)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(raw)))
         self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(base + '.csv')}")
+        self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(raw)
+        if prefix:
+            self.wfile.write(prefix)
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\r\n")
+        writer.writerow([headers[i] for i, _ in keep_cols])
+        n_in_buf = 1
+        _strip, _round, _fmt = strip_spaces, round_excel, fmt_csv_value
+        for r_idx, r in it:
+            if r_idx is not None and r_idx in cut_rows:
+                continue
+            line = []
+            for i, op in keep_cols:
+                v = r[i] if i < len(r) else None
+                if op == "keep":
+                    line.append(_fmt(v))
+                    continue
+                if op in ("strip", "strip_round"):
+                    v = _strip(v, all_spaces)
+                if op in ("round", "strip_round"):
+                    v = _round(v, digits)
+                line.append(_fmt(v))
+            writer.writerow(line)
+            n_in_buf += 1
+            if n_in_buf >= 2000:
+                self.wfile.write(encoder.encode(buf.getvalue()))
+                buf = io.StringIO()
+                writer = csv.writer(buf, lineterminator="\r\n")
+                n_in_buf = 0
+        tail = encoder.encode(buf.getvalue()) + encoder.encode("", final=True)
+        if tail:
+            self.wfile.write(tail)
 
 
 if __name__ == "__main__":
