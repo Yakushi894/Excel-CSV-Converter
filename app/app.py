@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import openpyxl
 
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 PORT = int(os.environ.get("PORT", "8080"))
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
@@ -178,7 +178,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div style="font-size:14px;line-height:1.9;margin-top:8px">
         <p><b>やることは3つだけです。</b></p>
         <ol>
-          <li><b>Excelファイルを選ぶ</b>（下の「1.」のボタン）。選んだ瞬間に中身が表で表示されます。</li>
+          <li><b>Excelファイルを選ぶ</b>（下の「1.」の枠にドラッグ＆ドロップ、またはクリックして選択）。選んだ瞬間に中身が表で表示されます。</li>
           <li><b>列ごとに処理を選ぶ</b>（「2.」の表の一番上の行にあるプルダウン）。迷ったら下の「一括」ボタンでOKです。</li>
           <li><b>「CSVをダウンロード」ボタンを押す</b>（「3.」）。CSVが保存されます。終わりです。</li>
         </ol>
@@ -207,7 +207,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
   <div class="card">
     <h2>1. Excelファイル</h2>
-    <input type="file" id="file" accept=".xlsx,.xlsm">
+    <div id="dropzone" style="border:2px dashed #1f6f43;border-radius:8px;padding:22px;text-align:center;background:#f2f8f4;cursor:pointer;margin-bottom:10px">
+      <div style="font-size:15px">ここにExcelファイルをドラッグ＆ドロップ</div>
+      <div class="hint">またはクリックしてファイルを選ぶ（.xlsx / .xlsm）</div>
+      <div id="dropName" style="font-size:13px;color:#1f6f43;margin-top:6px"></div>
+    </div>
+    <input type="file" id="file" accept=".xlsx,.xlsm" style="display:none">
     <select id="sheet" style="display:none"></select>
     <span class="msg" id="loadMsg"></span>
     <p class="hint">1行目を見出しとして扱います。同じ見出し構成のファイルでは、前回の列の選択が自動で復元されます。</p>
@@ -260,7 +265,21 @@ async function loadFile(sheet) {
   renderPreview(data);
   $("opCard").style.display = ""; $("dlCard").style.display = "";
 }
-$("file").addEventListener("change", () => { token = null; loadFile(); });
+$("file").addEventListener("change", () => { token = null; $("dropName").textContent = $("file").files[0] ? $("file").files[0].name : ""; loadFile(); });
+const dz = $("dropzone");
+dz.addEventListener("click", () => $("file").click());
+["dragenter","dragover"].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.style.background = "#dcefe2"; }));
+["dragleave","drop"].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.style.background = "#f2f8f4"; }));
+dz.addEventListener("drop", e => {
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!f) return;
+  if (!/\.(xlsx|xlsm)$/i.test(f.name)) { $("loadMsg").textContent = "対応形式は .xlsx / .xlsm です"; return; }
+  const dt = new DataTransfer(); dt.items.add(f);
+  $("file").files = dt.files;
+  $("file").dispatchEvent(new Event("change"));
+});
+// 画面のどこにもドロップできるように（ブラウザがファイルを開いてしまうのを防ぐ）
+["dragover","drop"].forEach(ev => window.addEventListener(ev, e => e.preventDefault()));
 $("sheet").addEventListener("change", e => loadFile(e.target.value));
 
 function renderPreview(data) {
