@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import openpyxl
 
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 PORT = int(os.environ.get("PORT", "8080"))
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
@@ -172,6 +172,39 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <header><h1>Excel-CSV-Converter</h1>
 <p>Excelを投げて、列ごとに「カット／空白削除／Round」を選んで、CSVでダウンロードします。ODBC等の外部接続は実行せず、保存されている値だけを使います。</p></header>
 <main>
+  <div class="card">
+    <details>
+      <summary style="cursor:pointer;font-size:16px;font-weight:bold">使い方（開いて読んでください）</summary>
+      <div style="font-size:14px;line-height:1.9;margin-top:8px">
+        <p><b>やることは3つだけです。</b></p>
+        <ol>
+          <li><b>Excelファイルを選ぶ</b>（下の「1.」のボタン）。選んだ瞬間に中身が表で表示されます。</li>
+          <li><b>列ごとに処理を選ぶ</b>（「2.」の表の一番上の行にあるプルダウン）。迷ったら下の「一括」ボタンでOKです。</li>
+          <li><b>「CSVをダウンロード」ボタンを押す</b>（「3.」）。CSVが保存されます。終わりです。</li>
+        </ol>
+        <p><b>プルダウンの意味</b></p>
+        <ul>
+          <li><b>そのまま</b> … 何もしない</li>
+          <li><b>カット（列を削除）</b> … その列をCSVに入れない</li>
+          <li><b>空白を削除</b> … スペースだけが入ったセルを空っぽにする。前後の余分なスペースも取る</li>
+          <li><b>Round</b> … 5.999999… のような数値を小数2桁に丸める（5.99999… → 6）</li>
+          <li><b>空白削除＋Round</b> … 両方やる</li>
+        </ul>
+        <p><b>色の意味（プレビューの表）</b></p>
+        <ul>
+          <li><span style="background:#fff3cd;padding:1px 6px">黄色</span> … スペースだけのセル。「空白を削除」を選ぶと空っぽになります</li>
+          <li><span style="background:#fde2e2;padding:1px 6px">赤</span> … 5.99999… のように化けた数値。「Round」を選ぶと直ります</li>
+        </ul>
+        <p><b>覚えておくこと</b></p>
+        <ul>
+          <li>列の選択は<b>自動で記憶</b>されます。同じ形式のExcelなら、次回は選ぶ手間なしでいきなりダウンロードできます</li>
+          <li>元のExcelファイルは変更されません。ODBC等の外部接続も実行しません（Excelで最後に保存した時点の値を使います）</li>
+          <li>CSVの文字コードは初期値「UTF-8（BOM付き）」のままで大抵OKです。取り込む先で文字化けしたら「Shift_JIS」に変えてください</li>
+          <li>特定の行を消したいときは「削除する行」にExcelの行番号を書きます（例: 3,5-7）。見出しの1行目は消せません</li>
+        </ul>
+      </div>
+    </details>
+  </div>
   <div class="card">
     <h2>1. Excelファイル</h2>
     <input type="file" id="file" accept=".xlsx,.xlsm">
