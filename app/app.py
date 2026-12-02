@@ -112,6 +112,20 @@ def header_signature(headers):
     return hashlib.sha256("\x1f".join(str(h) for h in headers).encode("utf-8")).hexdigest()[:16]
 
 
+def saved_op_for_column(saved, index, header):
+    """Restore a column op by index (new format) with header-key fallback (legacy).
+
+    New settings store ops as {"0": "keep", "1": "cut", ...} so duplicate/empty
+    headers do not collide. Old settings keyed by header string are still readable.
+    """
+    if not isinstance(saved, dict):
+        return "keep"
+    key = str(index)
+    if key in saved:
+        return saved[key]
+    return saved.get(header, "keep")
+
+
 def strip_spaces(value, all_spaces=False):
     """空白削除: スペースだけのセルは空欄に。前後の空白も除去。
     all_spaces=True のときはセル内の空白も全部消す。"""
@@ -842,7 +856,7 @@ class Handler(BaseHTTPRequestHandler):
                 "header": h,
                 "has_text": any(isinstance(v, str) and v.strip(SPACE_CHARS) for v in col_vals),
                 "has_num": any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in col_vals),
-                "saved_op": saved.get(h, "keep"),
+                "saved_op": saved_op_for_column(saved, i, h),
             })
         preview = [{"no": r_no, "cells": [cell_preview(v) for v in (list(r) + [None] * (len(headers) - len(r)))[:len(headers)]]}
                    for r_no, r in preview_rows]
@@ -924,10 +938,10 @@ class Handler(BaseHTTPRequestHandler):
             op = ops.get(str(i), "keep")
             if op != "cut":
                 keep_cols.append((i, op))
-        # 選択を保存（同じ見出し構成で次回復元。列の処理＋UI設定も記憶する。Issue #9 機能改善）
+        # 選択を保存（同じ見出し構成で次回復元。列番号キーで重複/空見出しでも混ざらない。Issue #5）
         settings = load_settings()
         settings[header_signature(headers)] = {
-            "ops": {h: ops.get(str(i), "keep") for i, h in enumerate(headers)},
+            "ops": {str(i): ops.get(str(i), "keep") for i in range(len(headers))},
             "ui": {"digits": digits, "encoding": req.get("encoding", "utf8bom"),
                    "date_format": req.get("date_format", "default"), "all_spaces": all_spaces},
         }
