@@ -10,12 +10,14 @@ import json
 import os
 import re
 import secrets
+import tempfile
+import threading
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import openpyxl
 
-APP_VERSION = "1.5"
+APP_VERSION = "1.6"
 PORT = int(os.environ.get("PORT", "8080"))
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
@@ -28,6 +30,9 @@ except Exception:
 # token -> {"path":..., "filename":..., "time":...}
 FILES = {}
 UPLOAD_TTL_SEC = 3600  # アップロードファイルは1時間で自動削除（Issue #9-1）
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # アップロード上限 200MB（Issue #8）
+MAX_JSON_BYTES = 10 * 1024 * 1024     # JSONリクエスト上限
+SETTINGS_LOCK = threading.RLock()     # settings.json の読み書きを直列化する（Issue #6）
 
 
 def cleanup_uploads():
@@ -92,20 +97,35 @@ def data_status():
 
 
 def load_settings():
-    try:
-        with open(SETTINGS_PATH, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    with SETTINGS_LOCK:
+        try:
+            with open(SETTINGS_PATH, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
 
 
 def save_settings(data):
-    try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=1)
-    except Exception:
-        pass
+    """一時ファイルに書いてから os.replace() で置き換える（アトミック書き込み、Issue #6）。
+    書き込み途中のファイルを load_settings() が読んで記憶が全消えする事故を防ぐ。"""
+    with SETTINGS_LOCK:
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(dir=DATA_DIR, prefix=".settings-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=1)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, SETTINGS_PATH)
+            except Exception:
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+                raise
+        except Exception:
+            pass
 
 
 def header_signature(headers):
@@ -136,21 +156,33 @@ def strip_spaces(value, all_spaces=False):
     return value.strip(SPACE_CHARS)
 
 
+def safe_digits(value, default=2):
+    """小数桁の入力を安全に解釈する。不正値（None・空・'e'等）は default、範囲は 0〜10 に収める（Issue #7）。"""
+    try:
+        d = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0, min(10, d))
+
+
 def round_excel(value, digits=2):
-    """ExcelのROUND互換（四捨五入・0方向でない通常の半上げ）。数値でなければそのまま。"""
-    if isinstance(value, bool) or value is None:
+    """ExcelのROUND互換（四捨五入・0方向でない通常の半上げ）。数値でなければそのまま。
+    文字列は対象外（'00123' 等のコードが数値に化けるのを防ぐ、Issue #1）。
+    丸めで精度溢れ等の例外が出たら元の値を返す（途中で切れたCSVを防ぐ、Issue #2）。"""
+    if isinstance(value, bool) or value is None or isinstance(value, str):
         return value
     if isinstance(value, (int, float)):
         num = Decimal(str(value))
-    elif isinstance(value, str):
-        try:
-            num = Decimal(value.strip())
-        except InvalidOperation:
-            return value
     else:
         return value
-    q = Decimal(1).scaleb(-digits)  # 10^-digits
-    r = num.quantize(q, rounding=ROUND_HALF_UP)
+    if not num.is_finite():  # inf / nan は丸めない
+        return value
+    digits = safe_digits(digits)
+    try:
+        q = Decimal(1).scaleb(-digits)  # 10^-digits
+        r = num.quantize(q, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, OverflowError):
+        return value
     if r == r.to_integral_value():
         return int(r)
     return float(r)
@@ -176,14 +208,17 @@ def fmt_csv_value(v, date_fmt=None):
             # 指数表記（1.234e-10等）は通常の小数表記に展開する（Issue #9-4）
             s = format(Decimal(str(v)), "f")
         return s
-    if date_fmt:
-        from datetime import datetime as _dt, date as _date, time as _tm
-        if isinstance(v, _dt):
+    from datetime import datetime as _dt, date as _date, time as _tm
+    if isinstance(v, (_dt, _date, _tm)):
+        if date_fmt:
+            if isinstance(v, _tm):
+                return v.strftime("%H:%M:%S")
             return v.strftime(date_fmt)
-        if isinstance(v, _date):
-            return v.strftime(date_fmt)
-        if isinstance(v, _tm):
-            return v.strftime("%H:%M:%S")
+        # 形式指定なし: 日付だけのセル（時刻 0:00:00）は YYYY-MM-DD で出す（Issue #8）
+        if isinstance(v, _dt) and v.time() == _tm(0, 0):
+            return v.strftime("%Y-%m-%d")
+        if isinstance(v, _date) and not isinstance(v, _dt):
+            return v.isoformat()
     return str(v)
 
 
@@ -363,11 +398,17 @@ def _fast_rows_impl(info, et_module, use_lxml):
             row_iter = ((None, el) for _, el in ET.iterparse(f, events=("end",))
                         if el.tag.endswith("}row") or el.tag == "row")
         seq = 0
+        prev_idx = None
         for _, row_el in row_iter:
             r_attr = int(row_el.get("r", 0))
             # r 属性がない行は連番で補う（「削除する行」を効かせるため。Issue #9-5）
             seq = r_attr if r_attr else seq + 1
             r_idx = seq
+            # XMLに存在しない空行を補う（openpyxlと結果をそろえる。Issue #3）
+            gap_from = 1 if prev_idx is None else prev_idx + 1
+            for gap_no in range(gap_from, r_idx):
+                yield (gap_no, [])
+            prev_idx = r_idx
             row = []
             auto = 0
             for c in row_el:
@@ -424,9 +465,18 @@ def open_sheet(path, sheet_name=None):
     戻り値: {"sheets", "sheet", "dim_rows", "rows": callable -> iterator of (row_no, values)}"""
     try:
         info = _fast_open(path, sheet_name)
-        # 先頭行が読めるか軽く確認（壊れた高速解釈を早期に検出）
+        # 先頭行が実際に読めるか、別インスタンスで試し読みして確認する
+        # （壊れた高速解釈を早期に検出し、openpyxlへ切り替える。Issue #7）
+        trial = _fast_open(path, sheet_name)
+        try:
+            trial_it = _fast_rows(trial)
+            next(trial_it, None)
+            trial_it.close()
+        finally:
+            trial["z"].close()
         return {"sheets": info["sheets"], "sheet": info["sheet"], "dim_rows": info["dim_rows"],
-                "rows": lambda: _fast_rows(info), "count_rows": lambda: _count_sheet_rows(info)}
+                "rows": lambda: _fast_rows(info), "count_rows": lambda: _count_sheet_rows(info),
+                "close": lambda: info["z"].close()}
     except Exception:
         wb_holder = {}
 
@@ -443,7 +493,19 @@ def open_sheet(path, sheet_name=None):
         chosen = sheet_name if sheet_name in names else names[0]
         dim = wb0[chosen].max_row
         wb0.close()
-        return {"sheets": names, "sheet": chosen, "dim_rows": dim, "rows": gen, "count_rows": None}
+
+        def count_rows_fallback():
+            # max_row が None のとき用の行数カウント（Issue #7）
+            wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+            try:
+                ws = wb[chosen]
+                return sum(1 for _ in ws.iter_rows(values_only=True))
+            finally:
+                wb.close()
+
+        return {"sheets": names, "sheet": chosen, "dim_rows": dim, "rows": gen,
+                "count_rows": count_rows_fallback if dim is None else None,
+                "close": lambda: None}
 
 
 def parse_multipart(body, content_type):
@@ -613,18 +675,26 @@ fetch("/api/health").then(r => r.json()).then(h => {
 
 async function loadFile(sheet) {
   const f = $("file").files[0];
-  if (!f) return;
+  if (!f && !token) return;
   const fd = new FormData();
-  fd.append("file", f);
-  if (sheet) fd.append("sheet", sheet);
-  if (token) fd.append("token", token);
+  // シート切替のときはファイルを再送せず、tokenとsheetだけ送る（Issue #4）
+  if (token) {
+    fd.append("token", token);
+    if (sheet) fd.append("sheet", sheet);
+  } else {
+    fd.append("file", f);
+    if (sheet) fd.append("sheet", sheet);
+  }
   $("loadMsg").textContent = "読み込み中…";
-  const res = await fetch("/api/preview", { method:"POST", body: fd });
-  const data = await res.json();
+  let res, data;
+  try {
+    res = await fetch("/api/preview", { method:"POST", body: fd });
+    data = await res.json();
+  } catch (e) { $("loadMsg").textContent = "読み込み失敗（通信エラー）"; return; }
   if (!res.ok) { $("loadMsg").textContent = data.error || "読み込み失敗"; return; }
   token = data.token; columns = data.columns;
   const sel = $("sheet");
-  sel.innerHTML = data.sheets.map(s => `<option ${s===data.sheet?"selected":""}>${s}</option>`).join("");
+  sel.innerHTML = data.sheets.map(s => `<option ${s===data.sheet?"selected":""}>${escapeHtml(s)}</option>`).join("");
   sel.style.display = data.sheets.length > 1 ? "" : "none";
   $("loadMsg").textContent = `${data.sheet}: ${data.columns.length}列 × データ${data.row_count}行`;
   if (data.saved_ui) {
@@ -689,7 +759,8 @@ document.querySelectorAll("[data-bulk]").forEach(b => b.addEventListener("click"
 function collectOps() {
   const ops = {};
   document.querySelectorAll(".op").forEach(sel => ops[sel.dataset.col] = sel.value);
-  return { token, ops, cut_rows: $("cutRows").value, digits: Number($("digits").value || 2),
+  const dn = Number($("digits").value);
+  return { token, ops, cut_rows: $("cutRows").value, digits: Number.isFinite(dn) ? Math.min(10, Math.max(0, Math.trunc(dn))) : 2,
            all_spaces: $("allSpaces").checked, date_format: $("dateFormat").value,
            sheet: $("sheet").value || undefined };
 }
@@ -712,7 +783,10 @@ $("dlBtn").addEventListener("click", async () => {
   const t0 = Date.now();
   const timer = setInterval(() => { $("dlMsg").textContent = `生成中… ${Math.floor((Date.now()-t0)/1000)}秒経過（行数が多いファイルは数分かかることがあります）`; }, 1000);
   $("dlMsg").textContent = "生成中…";
-  const res = await fetch("/api/download", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body) });
+  let res;
+  try {
+    res = await fetch("/api/download", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body) });
+  } catch (e) { clearInterval(timer); $("dlMsg").textContent = "生成失敗（通信エラー）"; return; }
   clearInterval(timer);
   if (!res.ok) { const d = await res.json().catch(()=>({})); $("dlMsg").textContent = d.error || "生成失敗"; return; }
   const blob = await res.blob();
@@ -722,7 +796,9 @@ $("dlBtn").addEventListener("click", async () => {
   const m = cd.match(/filename\*=UTF-8''([^;]+)/);
   a.download = m ? decodeURIComponent(m[1]) : "export.csv";
   a.click(); URL.revokeObjectURL(a.href);
-  $("dlMsg").textContent = "ダウンロードしました。この列の選択は次回（同じ見出し構成）も自動で復元されます。";
+  const sjisRep = res.headers.get("X-ECC-Sjis-Replaced");
+  $("dlMsg").textContent = "ダウンロードしました。この列の選択は次回（同じ見出し構成）も自動で復元されます。"
+    + (sjisRep ? ` ※Shift_JISで変換できない文字が ${sjisRep} 件あり、「?」に置き換えました。` : "");
 });
 </script>
 </body></html>
@@ -796,6 +872,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
+        # サイズ上限を超えたら読み込まずに 413 を返す（Issue #8）
+        limit = MAX_UPLOAD_BYTES if self.path == "/api/preview" else MAX_JSON_BYTES
+        if length > limit:
+            return self.send_json(413, {"error": f"ファイルが大きすぎます（上限 {limit // (1024 * 1024)}MB）"})
         body = self.rfile.read(length) if length else b""
         if self.path == "/api/preview":
             self.handle_preview(body)
@@ -817,6 +897,14 @@ class Handler(BaseHTTPRequestHandler):
             filename, data = file_part
             if not filename.lower().endswith((".xlsx", ".xlsm")):
                 return self.send_json(400, {"error": "対応形式は .xlsx / .xlsm です"})
+            # 新しいファイルが来たら、前のトークンのファイルは削除する（Issue #4）
+            old_token = token
+            if old_token and old_token in FILES and old_token != token:
+                try:
+                    os.remove(FILES[old_token]["path"])
+                except Exception:
+                    pass
+                FILES.pop(old_token, None)
             token = secrets.token_hex(8)
             path = os.path.join(UPLOAD_DIR, token + ".xlsx")
             with open(path, "wb") as f:
@@ -867,6 +955,11 @@ class Handler(BaseHTTPRequestHandler):
             row_count = (total - 1) if total else scanned
         else:
             row_count = scanned
+        if info.get("close"):
+            try:
+                info["close"]()
+            except Exception:
+                pass
         self.send_json(200, {
             "token": token, "sheets": info["sheets"], "sheet": info["sheet"],
             "columns": columns, "row_count": row_count, "preview": preview,
@@ -875,6 +968,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_outpreview(self, body):
         """DL前の確認用: 選択した処理を適用した「出力イメージ」を先頭10行だけ返す。"""
+        cleanup_uploads()
         try:
             req = json.loads(body.decode("utf-8"))
         except Exception:
@@ -891,8 +985,8 @@ class Handler(BaseHTTPRequestHandler):
         if first is None:
             return self.send_json(400, {"error": "空のシートです"})
         headers = [fmt_csv_value(v) for v in first[1]]
-        ops = req.get("ops", {})
-        digits = int(req.get("digits", 2))
+        ops = req.get("ops", {}) if isinstance(req.get("ops", {}), dict) else {}
+        digits = safe_digits(req.get("digits", 2))
         all_spaces = bool(req.get("all_spaces"))
         date_fmt = DATE_FORMATS.get(req.get("date_format", "default"))
         cut_rows = parse_cut_rows(req.get("cut_rows", ""))
@@ -904,6 +998,11 @@ class Handler(BaseHTTPRequestHandler):
             out_rows.append({"no": r_no, "cells": apply_ops_row(r, keep_cols, digits, all_spaces, date_fmt)})
             if len(out_rows) >= 10:
                 break
+        if info.get("close"):
+            try:
+                info["close"]()
+            except Exception:
+                pass
         self.send_json(200, {
             "headers": [headers[i] for i, _ in keep_cols],
             "rows": out_rows,
@@ -911,6 +1010,7 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def handle_download(self, body):
+        cleanup_uploads()
         try:
             req = json.loads(body.decode("utf-8"))
         except Exception:
@@ -927,8 +1027,8 @@ class Handler(BaseHTTPRequestHandler):
         if first is None:
             return self.send_json(400, {"error": "空のシートです"})
         headers = [fmt_csv_value(v) for v in first[1]]
-        ops = req.get("ops", {})
-        digits = int(req.get("digits", 2))
+        ops = req.get("ops", {}) if isinstance(req.get("ops", {}), dict) else {}
+        digits = safe_digits(req.get("digits", 2))
         all_spaces = bool(req.get("all_spaces"))
         date_fmt = DATE_FORMATS.get(req.get("date_format", "default"))
         # 削除する行（Excel行番号。1=見出し）
@@ -938,14 +1038,16 @@ class Handler(BaseHTTPRequestHandler):
             op = ops.get(str(i), "keep")
             if op != "cut":
                 keep_cols.append((i, op))
-        # 選択を保存（同じ見出し構成で次回復元。列番号キーで重複/空見出しでも混ざらない。Issue #5）
-        settings = load_settings()
-        settings[header_signature(headers)] = {
-            "ops": {str(i): ops.get(str(i), "keep") for i in range(len(headers))},
-            "ui": {"digits": digits, "encoding": req.get("encoding", "utf8bom"),
-                   "date_format": req.get("date_format", "default"), "all_spaces": all_spaces},
-        }
-        save_settings(settings)
+        # 選択を保存（同じ見出し構成で次回復元。列番号キーで重複/空見出しでも混ざらない。
+        # 読み込み・更新・保存はロックで直列化する。Issue #5 / #6）
+        with SETTINGS_LOCK:
+            settings = load_settings()
+            settings[header_signature(headers)] = {
+                "ops": {str(i): ops.get(str(i), "keep") for i in range(len(headers))},
+                "ui": {"digits": digits, "encoding": req.get("encoding", "utf8bom"),
+                       "date_format": req.get("date_format", "default"), "all_spaces": all_spaces},
+            }
+            save_settings(settings)
 
         # 行をストリーム処理しながら少しずつエンコードする（大きなファイルでもメモリを食わない）
         enc = req.get("encoding", "utf8bom")
@@ -957,12 +1059,35 @@ class Handler(BaseHTTPRequestHandler):
             codec, ctype, prefix = "utf-8", "text/csv; charset=utf-8", b"\xef\xbb\xbf"
         import codecs
         encoder = codecs.getincrementalencoder(codec)(errors="replace")
+        # Shift_JIS のときだけ、ヘッダ送信前に変換できない文字の件数を数える（Issue #8）。
+        # 件数はレスポンスヘッダで返し、画面で警告する（黙って '?' に置き換えない）。
+        sjis_replaced = 0
+        if codec == "cp932":
+            try:
+                info2 = open_sheet(FILES[token]["path"], req.get("sheet"))
+                it2 = info2["rows"]()
+                next(it2, None)
+                for r_idx2, r2 in it2:
+                    if r_idx2 is not None and r_idx2 in cut_rows:
+                        continue
+                    for cell in apply_ops_row(r2, keep_cols, digits, all_spaces, date_fmt):
+                        for ch in cell:
+                            try:
+                                ch.encode("cp932")
+                            except UnicodeEncodeError:
+                                sjis_replaced += 1
+                if info2.get("close"):
+                    info2["close"]()
+            except Exception:
+                sjis_replaced = 0
         # 先にヘッダを送って、生成しながら少しずつ返す（大きなファイルでも待ち時間の体感とメモリを抑える）
         base = re.sub(r"\.(xlsx|xlsm)$", "", FILES[token]["filename"], flags=re.I) or "export"
         from urllib.parse import quote
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(base + '.csv')}")
+        if sjis_replaced:
+            self.send_header("X-ECC-Sjis-Replaced", str(sjis_replaced))
         self.send_header("Connection", "close")
         self.end_headers()
         if prefix:
@@ -972,32 +1097,50 @@ class Handler(BaseHTTPRequestHandler):
         writer.writerow([headers[i] for i, _ in keep_cols])
         n_in_buf = 1
         _strip, _round, _fmt = strip_spaces, round_excel, fmt_csv_value
-        for r_idx, r in it:
-            if r_idx is not None and r_idx in cut_rows:
-                continue
-            line = []
-            for i, op in keep_cols:
-                v = r[i] if i < len(r) else None
-                if op == "keep":
-                    line.append(_fmt(v, date_fmt))
+        try:
+            for r_idx, r in it:
+                if r_idx is not None and r_idx in cut_rows:
                     continue
-                if op in ("strip", "strip_round"):
-                    v = _strip(v, all_spaces)
-                if op in ("round", "strip_round"):
-                    v = _round(v, digits)
-                line.append(_fmt(v, date_fmt))
-            writer.writerow(line)
-            n_in_buf += 1
-            if n_in_buf >= 2000:
+                line = []
+                for i, op in keep_cols:
+                    v = r[i] if i < len(r) else None
+                    if op == "keep":
+                        line.append(_fmt(v, date_fmt))
+                        continue
+                    if op in ("strip", "strip_round"):
+                        v = _strip(v, all_spaces)
+                    if op in ("round", "strip_round"):
+                        v = _round(v, digits)
+                    line.append(_fmt(v, date_fmt))
+                writer.writerow(line)
+                n_in_buf += 1
+                if n_in_buf >= 2000:
+                    self.wfile.write(encoder.encode(buf.getvalue()))
+                    buf = io.StringIO()
+                    writer = csv.writer(buf, lineterminator="\r\n")
+                    n_in_buf = 0
+        except Exception as e:
+            # 途中で失敗したら、切れたCSVが成功に見えないよう末尾に印を残す（Issue #2）
+            print(f"download generation error: {e}", flush=True)
+            try:
+                buf = io.StringIO()
+                csv.writer(buf, lineterminator="\r\n").writerow(
+                    ["# ERROR: 生成中にエラーが発生し、途中で終了しました"])
                 self.wfile.write(encoder.encode(buf.getvalue()))
                 buf = io.StringIO()
-                writer = csv.writer(buf, lineterminator="\r\n")
-                n_in_buf = 0
+            except Exception:
+                pass
+        if info.get("close"):
+            try:
+                info["close"]()
+            except Exception:
+                pass
         tail = encoder.encode(buf.getvalue()) + encoder.encode("", final=True)
         if tail:
             self.wfile.write(tail)
 
 
 if __name__ == "__main__":
+    cleanup_uploads()  # 起動時に期限切れの残ファイルを掃除する（Issue #4）
     print(f"Excel-CSV-Converter v{APP_VERSION} listening on :{PORT}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
