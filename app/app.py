@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import openpyxl
 
-APP_VERSION = "1.4"
+APP_VERSION = "1.5"
 PORT = int(os.environ.get("PORT", "8080"))
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
@@ -25,8 +25,32 @@ try:
 except Exception:
     pass  # 保存先に問題がある場合は起動はさせて、画面の権限チェックで知らせる
 
-# token -> {"path":..., "filename":...}
+# token -> {"path":..., "filename":..., "time":...}
 FILES = {}
+UPLOAD_TTL_SEC = 3600  # アップロードファイルは1時間で自動削除（Issue #9-1）
+
+
+def cleanup_uploads():
+    """期限切れのアップロードファイルを削除する。コンテナ再起動で残ったファイルも掃除する。"""
+    import time as _time
+    now = _time.time()
+    for token, info in list(FILES.items()):
+        if now - info.get("time", now) > UPLOAD_TTL_SEC:
+            try:
+                os.remove(info["path"])
+            except Exception:
+                pass
+            FILES.pop(token, None)
+    try:
+        for name in os.listdir(UPLOAD_DIR):
+            p = os.path.join(UPLOAD_DIR, name)
+            try:
+                if os.path.isfile(p) and now - os.path.getmtime(p) > UPLOAD_TTL_SEC:
+                    os.remove(p)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 SPACE_CHARS = " \t\r\n\u3000"  # 半角スペース/タブ/全角スペース
 
@@ -118,14 +142,34 @@ def round_excel(value, digits=2):
     return float(r)
 
 
-def fmt_csv_value(v):
+DATE_FORMATS = {
+    "default": None,               # 現行: 2026-12-02 00:00:00
+    "slash": "%Y/%m/%d",           # 2026/12/02
+    "slash_time": "%Y/%m/%d %H:%M:%S",
+    "hyphen": "%Y-%m-%d",          # 2026-12-02
+}
+
+
+def fmt_csv_value(v, date_fmt=None):
     if v is None:
         return ""
     if isinstance(v, float):
         # 6.0 のような値は 6 と出す。1.5 は 1.5 のまま
         if v == int(v) and abs(v) < 1e15:
             return str(int(v))
-        return repr(v)
+        s = repr(v)
+        if "e" in s or "E" in s:
+            # 指数表記（1.234e-10等）は通常の小数表記に展開する（Issue #9-4）
+            s = format(Decimal(str(v)), "f")
+        return s
+    if date_fmt:
+        from datetime import datetime as _dt, date as _date, time as _tm
+        if isinstance(v, _dt):
+            return v.strftime(date_fmt)
+        if isinstance(v, _date):
+            return v.strftime(date_fmt)
+        if isinstance(v, _tm):
+            return v.strftime("%H:%M:%S")
     return str(v)
 
 
@@ -304,8 +348,12 @@ def _fast_rows_impl(info, et_module, use_lxml):
         else:
             row_iter = ((None, el) for _, el in ET.iterparse(f, events=("end",))
                         if el.tag.endswith("}row") or el.tag == "row")
+        seq = 0
         for _, row_el in row_iter:
-            r_idx = int(row_el.get("r", 0)) or None
+            r_attr = int(row_el.get("r", 0))
+            # r 属性がない行は連番で補う（「削除する行」を効かせるため。Issue #9-5）
+            seq = r_attr if r_attr else seq + 1
+            r_idx = seq
             row = []
             auto = 0
             for c in row_el:
@@ -473,7 +521,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </ul>
         <p><b>覚えておくこと</b></p>
         <ul>
-          <li>列の選択は<b>自動で記憶</b>されます。同じ形式のExcelなら、次回は選ぶ手間なしでいきなりダウンロードできます</li>
+          <li>列の選択は<b>自動で記憶</b>されます。同じ形式のExcelなら、次回は選ぶ手間なしでいきなりダウンロードできます（Roundの桁数・文字コード・日付の形式も一緒に記憶されます）</li>
+          <li>日付のセルは「日付の出力形式」で <b>2026/12/02</b> のような形にも変えられます</li>
+          <li>アップロードしたファイルは1時間で自動的に消えます</li>
           <li>元のExcelファイルは変更されません。ODBC等の外部接続も実行しません（Excelで最後に保存した時点の値を使います）</li>
           <li>CSVの文字コードは初期値「UTF-8（BOM付き）」のままで大抵OKです。取り込む先で文字化けしたら「Shift_JIS」に変えてください</li>
           <li>特定の行を消したいときは「削除する行」にExcelの行番号を書きます（例: 3,5-7）。見出しの1行目は消せません</li>
@@ -508,6 +558,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <label>空白削除でセル内の空白も全部消す <input type="checkbox" id="allSpaces"></label>
       <label>CSV文字コード
         <select id="encoding"><option value="utf8bom">UTF-8（BOM付き）</option><option value="sjis">Shift_JIS</option><option value="utf8">UTF-8</option></select>
+      </label>
+      <label>日付の出力形式
+        <select id="dateFormat"><option value="default">2026-12-02 00:00:00</option><option value="slash">2026/12/02</option><option value="slash_time">2026/12/02 00:00:00</option><option value="hyphen">2026-12-02</option></select>
       </label>
     </div>
     <p class="hint">プレビュー: <span style="background:#fff3cd;padding:1px 6px">黄色</span> = スペースだけのセル ／ <span style="background:#fde2e2;padding:1px 6px">赤</span> = 5.99999… のように小数部が 9 や 0 の連続になっている数値（Round候補）</p>
@@ -560,6 +613,12 @@ async function loadFile(sheet) {
   sel.innerHTML = data.sheets.map(s => `<option ${s===data.sheet?"selected":""}>${s}</option>`).join("");
   sel.style.display = data.sheets.length > 1 ? "" : "none";
   $("loadMsg").textContent = `${data.sheet}: ${data.columns.length}列 × データ${data.row_count}行`;
+  if (data.saved_ui) {
+    if (data.saved_ui.digits !== undefined) $("digits").value = data.saved_ui.digits;
+    if (data.saved_ui.encoding) $("encoding").value = data.saved_ui.encoding;
+    if (data.saved_ui.date_format) $("dateFormat").value = data.saved_ui.date_format;
+    if (data.saved_ui.all_spaces !== undefined) $("allSpaces").checked = !!data.saved_ui.all_spaces;
+  }
   renderPreview(data);
   $("opCard").style.display = ""; $("outCard").style.display = ""; $("dlCard").style.display = "";
   $("outPreview").innerHTML = ""; $("outMsg").textContent = "";
@@ -617,7 +676,8 @@ function collectOps() {
   const ops = {};
   document.querySelectorAll(".op").forEach(sel => ops[sel.dataset.col] = sel.value);
   return { token, ops, cut_rows: $("cutRows").value, digits: Number($("digits").value || 2),
-           all_spaces: $("allSpaces").checked, sheet: $("sheet").value || undefined };
+           all_spaces: $("allSpaces").checked, date_format: $("dateFormat").value,
+           sheet: $("sheet").value || undefined };
 }
 
 $("outBtn").addEventListener("click", async () => {
@@ -635,8 +695,11 @@ $("outBtn").addEventListener("click", async () => {
 
 $("dlBtn").addEventListener("click", async () => {
   const body = Object.assign(collectOps(), { encoding: $("encoding").value });
+  const t0 = Date.now();
+  const timer = setInterval(() => { $("dlMsg").textContent = `生成中… ${Math.floor((Date.now()-t0)/1000)}秒経過（行数が多いファイルは数分かかることがあります）`; }, 1000);
   $("dlMsg").textContent = "生成中…";
   const res = await fetch("/api/download", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body) });
+  clearInterval(timer);
   if (!res.ok) { const d = await res.json().catch(()=>({})); $("dlMsg").textContent = d.error || "生成失敗"; return; }
   const blob = await res.blob();
   const a = document.createElement("a");
@@ -668,7 +731,7 @@ def parse_cut_rows(text):
     return cut
 
 
-def apply_ops_row(r, keep_cols, digits, all_spaces):
+def apply_ops_row(r, keep_cols, digits, all_spaces, date_fmt=None):
     line = []
     for i, op in keep_cols:
         v = r[i] if i < len(r) else None
@@ -676,7 +739,7 @@ def apply_ops_row(r, keep_cols, digits, all_spaces):
             v = strip_spaces(v, all_spaces)
         if op in ("round", "strip_round"):
             v = round_excel(v, digits)
-        line.append(fmt_csv_value(v))
+        line.append(fmt_csv_value(v, date_fmt))
     return line
 
 
@@ -730,6 +793,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "not found"})
 
     def handle_preview(self, body):
+        cleanup_uploads()
         ctype = self.headers.get("Content-Type", "")
         parts = parse_multipart(body, ctype)
         token = parts.get("token") if isinstance(parts.get("token"), str) else None
@@ -743,7 +807,8 @@ class Handler(BaseHTTPRequestHandler):
             path = os.path.join(UPLOAD_DIR, token + ".xlsx")
             with open(path, "wb") as f:
                 f.write(data)
-            FILES[token] = {"path": path, "filename": filename}
+            import time as _time
+            FILES[token] = {"path": path, "filename": filename, "time": _time.time()}
         if not token or token not in FILES:
             return self.send_json(400, {"error": "先にファイルを選んでください"})
         try:
@@ -791,6 +856,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {
             "token": token, "sheets": info["sheets"], "sheet": info["sheet"],
             "columns": columns, "row_count": row_count, "preview": preview,
+            "saved_ui": settings.get(header_signature(headers), {}).get("ui", {}),
         })
 
     def handle_outpreview(self, body):
@@ -814,13 +880,14 @@ class Handler(BaseHTTPRequestHandler):
         ops = req.get("ops", {})
         digits = int(req.get("digits", 2))
         all_spaces = bool(req.get("all_spaces"))
+        date_fmt = DATE_FORMATS.get(req.get("date_format", "default"))
         cut_rows = parse_cut_rows(req.get("cut_rows", ""))
         keep_cols = [(i, ops.get(str(i), "keep")) for i in range(len(headers)) if ops.get(str(i), "keep") != "cut"]
         out_rows = []
         for r_no, r in it:
             if r_no is not None and r_no in cut_rows:
                 continue
-            out_rows.append({"no": r_no, "cells": apply_ops_row(r, keep_cols, digits, all_spaces)})
+            out_rows.append({"no": r_no, "cells": apply_ops_row(r, keep_cols, digits, all_spaces, date_fmt)})
             if len(out_rows) >= 10:
                 break
         self.send_json(200, {
@@ -849,6 +916,7 @@ class Handler(BaseHTTPRequestHandler):
         ops = req.get("ops", {})
         digits = int(req.get("digits", 2))
         all_spaces = bool(req.get("all_spaces"))
+        date_fmt = DATE_FORMATS.get(req.get("date_format", "default"))
         # 削除する行（Excel行番号。1=見出し）
         cut_rows = parse_cut_rows(req.get("cut_rows", ""))
         keep_cols = []
@@ -856,10 +924,12 @@ class Handler(BaseHTTPRequestHandler):
             op = ops.get(str(i), "keep")
             if op != "cut":
                 keep_cols.append((i, op))
-        # 選択を保存（同じ見出し構成で次回復元）
+        # 選択を保存（同じ見出し構成で次回復元。列の処理＋UI設定も記憶する。Issue #9 機能改善）
         settings = load_settings()
         settings[header_signature(headers)] = {
             "ops": {h: ops.get(str(i), "keep") for i, h in enumerate(headers)},
+            "ui": {"digits": digits, "encoding": req.get("encoding", "utf8bom"),
+                   "date_format": req.get("date_format", "default"), "all_spaces": all_spaces},
         }
         save_settings(settings)
 
@@ -895,13 +965,13 @@ class Handler(BaseHTTPRequestHandler):
             for i, op in keep_cols:
                 v = r[i] if i < len(r) else None
                 if op == "keep":
-                    line.append(_fmt(v))
+                    line.append(_fmt(v, date_fmt))
                     continue
                 if op in ("strip", "strip_round"):
                     v = _strip(v, all_spaces)
                 if op in ("round", "strip_round"):
                     v = _round(v, digits)
-                line.append(_fmt(v))
+                line.append(_fmt(v, date_fmt))
             writer.writerow(line)
             n_in_buf += 1
             if n_in_buf >= 2000:
